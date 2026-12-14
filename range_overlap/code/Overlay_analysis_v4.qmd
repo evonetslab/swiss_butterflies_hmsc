@@ -1,0 +1,203 @@
+---
+title: "Calculate overlap in range between butterflies and their host plants"
+author: "Elena Quintero"
+date: "`r Sys.Date()`"
+format:
+  html:
+    code-fold: true
+    toc: true
+    embed-resources: true
+params:
+  scenario: 'current'
+---
+
+
+```{r}
+#| include: false
+# Specifcy parameters here to allow running the chunks outside quarto render
+if (!exists("params")) {
+  params <- list(scenario = 'current') #'current', 'future_26', 'future_85'
+}
+```
+
+Load packages:
+
+```{r}
+library(here)
+library(tidyr)
+library(dplyr)
+library(tibble)
+library(ggplot2)
+```
+
+## Load data
+
+```{r}
+# Load predictions
+
+preds = read.csv(here('hmsc/output', paste0('pred_all_mean_', params$scenario, '_non_spat_no_hpc.csv')))
+# predictions = read.csv('/Users/elqu2194/Library/CloudStorage/OneDrive-Sverigeslantbruksuniversitet/Archivos de Mariana Pires Braga - EvonetsLab/Projects/SwissLeps/HMSC/nonspatial/HMSC_predicted_ranges/pred_all_mean_current_non_spat_no_hpc.csv')
+
+# Load coords
+load("~/OneDrive - Sveriges lantbruksuniversitet/Archivos de Mariana Pires Braga - EvonetsLab/Projects/SwissLeps/HMSC/data/Compiled_data/Data_all_v6.RData")
+
+coords <- data$pred_data$coordinates |> as.data.frame()
+```
+
+```{r}
+# Check lengths of coords and predictions
+head(coords)
+nrow(coords)
+# head(predictions)
+nrow(preds)
+```
+
+Even if the number of observations do not match with the coords, continue the code.
+
+For the moment, I will combine the predictions with the firsts rows of the coords.
+
+## Combine coords and predicitions
+
+```{r}
+pred_coords <- cbind(coords[1:nrow(preds), ], preds) 
+predictions <- pred_coords
+```
+
+## Load matrix of species interactions
+
+```{r}
+species_matrix = read.csv(here('interaction/data/Swiss_web_gen_strict.csv')) |> 
+  column_to_rownames("X") |>
+  as.matrix() |>
+  t()
+```
+
+## Get butterfly neightbours 
+
+Assuming butterflies can use hosts in neightbouring cells. Each cell is 1km, se we assume they can use hosts in a 3x3km grid.
+
+Get the coordinates grid and plot it:
+
+```{r}
+# xy    <- as.matrix(coords[, 1:2]) #if we used all the coords (and not only the first rows that match the predictions)
+xy    <- as.matrix(predictions[, 1:2])
+# Find cell size (resolution)
+res_x <- min(diff(sort(unique(xy[, 1]))))
+res_y <- min(diff(sort(unique(xy[, 2]))))
+# Convert coordinates to integer grid positions
+ix    <- round((xy[, 1] - min(xy[, 1])) / res_x)   # integer grid column
+iy    <- round((xy[, 2] - min(xy[, 2])) / res_y)   # integer grid row
+# Give each cell a unique key based on its grid position
+key   <- paste(ix, iy)
+
+# Plot the grid
+key_df <- data.frame(x = xy[, 1], y = xy[, 2], key = key)
+
+ggplot(key_df, aes(x, y)) +
+  geom_tile(width = res_x, height = res_y,
+            colour = "grey10", fill = "grey80", linewidth = 0.05) +
+  # geom_text(aes(label = key), size = 2) +
+  coord_equal() +
+  labs(x = "X", y = "Y") +
+  # scale_y_continuous(limits = c(1100000, 1150000)) +
+  # scale_x_continuous(limits = c(2500000, 2550000)) +
+  theme_minimal()
+```
+
+Get identity of butterflies neighbouring cells:
+
+```{r}
+# Get a list of the 9 window positions we are interested in for each butterfly cell
+offsets <- expand.grid(dx = -1:1, dy = -1:1)        # 3x3 window including the cell itself
+# For every cell, look for the cell ID of its neighbour
+nb_idx  <- sapply(seq_len(nrow(offsets)), function(k)
+  match(paste(ix + offsets$dx[k], iy + offsets$dy[k]), key))
+# nb_idx: one row per cell, 9 columns = cell ID of itself + 8 neighbours (NA = no cell)
+```
+
+
+# Calculate overlap
+
+Helper functions:
+1) calculates the aggregated probability in the given cell
+1) calculates the aggregated probability given that butterflies can move
+
+```{r}
+# P(at least one) across the columns of a matrix; returns 0 when there are no columns
+agg_prob <- function(m) 1 - exp(rowSums(log1p(-as.matrix(m))))
+
+# P(present in the cell or any of its 8 neighbours)
+move_prob <- function(p) {
+  P <- matrix(p[nb_idx], nrow = nrow(nb_idx))
+  P[is.na(P)] <- 0                                  # edge / missing cells count as absent
+  agg_prob(P)
+}
+```
+
+
+```{r}
+# Fields to calculate
+range_butterfly = {}
+range_butterfly_movement = {}
+range_hosts = {}
+overlap_host = {}
+overlap_host_movement = {}
+overlap_all = {}
+
+# List of butterfly and plant names
+plant_names = colnames(species_matrix)
+butterfly_names = rownames(species_matrix)
+# plant_names = plant_names[plant_names %in% colnames(predictions)] #filter to taxa with range predicted data
+# butterfly_names = butterfly_names[butterfly_names %in% colnames(predictions)] #filter to taxa with range predicted data
+
+# Get prediction matrix for all plants with interaction data in the matrix (excluding those with no info)
+pred_all = as.matrix(predictions[, colnames(predictions) %in% plant_names])
+ncol(pred_all)
+# Calculate the aggregated probability of presence across all plants
+pred_all_agg = round(apply(pred_all, 1, function(x) 1 - prod(1-x)), 5)
+sum(pred_all_agg)
+
+for (i in 1:length(butterfly_names)) {
+  
+  # Get name of butterfly and list of hosts
+  butterfly_name = butterfly_names[i]
+  host_names = plant_names[which(species_matrix[butterfly_name, plant_names] == 1)]
+  print(paste0("Calculating range of ", butterfly_name, " with ", paste(host_names, collapse=", ")))
+  
+  # Extract predictions ranges of interest for butterfly and hosts 
+  pred_bf   = as.matrix(predictions[, butterfly_name])
+  pred_host = as.matrix(predictions[, colnames(predictions) %in% host_names])
+
+  # Aggregate predicted probs for all the hosts in one column
+  pred_host_agg = round(apply(pred_host, 1, function(x) 1-prod(1-x)),5)
+  
+  # BUTTERFLY MOVEMENT VERSION CALCULATION
+  # pred_bf_movement = matrix(pred_bf[nb_idx], nrow = nrow(nb_idx))
+  # pred_bf_movement[is.na(pred_bf_movement)] <- 0
+  # pred_bf_movement_agg = round(apply(pred_bf_movement, 1, function(x) 1-prod(1-x)),5) # Aggregate predicted probs for butterfly movement in one column
+  
+  pred_host_movement = matrix(pred_host_agg[nb_idx], nrow = nrow(nb_idx))
+  pred_host_movement[is.na(pred_host_movement)] <- 0
+  pred_host_movement_agg = round(apply(pred_host_movement, 1, function(x) 1-prod(1-x)),5) 
+  
+  # Sum all cells
+  range_butterfly[i]          = sum(pred_bf)
+  # range_butterfly_movement[i] = sum(pred_bf_movement_agg)
+  range_hosts[i]              = sum(pred_host_agg)
+  overlap_host[i]             = sum(pred_bf * pred_host_agg)
+  overlap_host_movement[i]    = sum(pred_bf * pred_host_movement_agg)
+  overlap_all[i]              = sum(pred_bf * pred_all_agg)
+  
+}
+
+#collect results
+range_current_df = data.frame(Species = butterfly_names,
+                              Range = range_butterfly,
+                              # Range_movement = range_butterfly_movement,
+                              Range_hosts = range_hosts,
+                              Overlap_hosts = overlap_host,
+                              Overlap_hosts_movement = overlap_host_movement,
+                              Overlap_any_plant = overlap_all)
+
+```
+
